@@ -1,98 +1,102 @@
 [English](./01-three-lessons-shipping-commercial-ai-saas.md) | [ภาษาไทย](./01-three-lessons-shipping-commercial-ai-saas.th.md)
 
-# From Photographer to Solo AI SaaS Builder: 3 Production Lessons That Make AI-Built Products Commercially Reliable
+# From Photographer to Solo AI SaaS Builder: 3 Production Lessons & How I Reject Risky AI Output
 
-Anyone can ship an AI-generated demo in an afternoon.
+Anyone can generate a working demo with AI in an afternoon.
 
-The real gap — the part recruiters, CTOs, and paying clients actually care about — is keeping an AI-built product **alive under real traffic, protecting live customer data from silent mistakes, and keeping cloud bills low enough for the business to stay profitable.**
+The real engineering work begins after launch: **reviewing AI output skeptically, protecting live customer data, measuring database scan behavior accurately, and managing cloud cost tradeoffs.**
 
-I am a photographer (**BOOM STUDIOs**), not a traditionally trained software engineer. Using an AI-first engineering workflow, I architected, shipped, and operated **StudioFlow Cloud** — a multi-product SaaS suite — from zero to production in **2 months**:
+I am a former photographer (**BOOM STUDIOs**). Using an AI-first engineering process, I designed, launched, and operate **StudioFlow Cloud** (a multi-product serverless SaaS platform on 16 Cloudflare Workers). **Launched in two months. Peak daily traffic reached 685K requests.**
 
-- **464+** studios served · **1,700+** PRO albums
-- **150K+** album views · **312K+** photo downloads
-- **685K** peak requests/day with **0 errors** across **16/16** Cloudflare Workers
-
-Here are the 3 unglamorous production lessons that turned fast AI iteration into a dependable commercial system — distilled generically so you can apply them to any AI-built product.
+Below are 3 practical lessons — including a concrete synthetic example of how I inspect, reject, and verify AI-generated SQL before it ever touches live users.
 
 ---
 
 ```mermaid
 flowchart LR
-    A["AI-First Rapid Build"] --> B["Gate 1: Data Safety (Zero Data Loss)"]
-    B --> C["Gate 2: Read & Cache Discipline"]
-    C --> D["Gate 3: Cloud FinOps Guardrails"]
-    D --> E["Reliable Commercial SaaS"]
+    A["AI Draft"] --> B["Review & Reject Risky Output"]
+    B --> C["Gate 1: Migration & Row Checks"]
+    C --> D["Gate 2: Cache & Index Discipline"]
+    D --> E["Gate 3: Cloud FinOps & Tradeoffs"]
+    E --> F["Production Release"]
 ```
 
 ---
 
-## Lesson 1 — Stop AI Agents From Silently Wiping Live Data
+## Lesson 1 — Review & Reject Risky AI SQL (Synthetic Example)
 
-AI coding tools optimize for making a test pass *right now*, not for protecting records created by real customers months ago. Left unchecked, generated SQL migrations frequently reach for destructive shortcuts:
+AI coding tools optimize for passing the immediate prompt, not for protecting existing columns or historical rows. A classic example is `INSERT OR REPLACE`:
 
-- **`DROP TABLE` / `ALTER TABLE ... DROP COLUMN`** before running services stop referencing them
-- **`INSERT OR REPLACE`**, which deletes the existing row first, quietly wipes omitted columns, and can trigger `ON DELETE CASCADE`
-- **Unbounded `DELETE FROM table`** without a `WHERE` clause, or `ADD COLUMN ... NOT NULL` without a `DEFAULT`
+### Synthetic AI Proposal *(Rejected)*
 
-**What worked:** Treat every migration as **additive-only** (`CREATE TABLE IF NOT EXISTS`, `ADD COLUMN ... DEFAULT`, `ON CONFLICT ... DO UPDATE`) and enforce an automated pre/post-deploy safety gate that blocks destructive SQL and checks exact row-count parity (`afterCount >= beforeCount`).
+```sql
+-- AI proposed updating a user's display name like this:
+INSERT OR REPLACE INTO user_profiles (user_id, display_name)
+VALUES ('u-demo-1', 'Updated Name');
+```
 
-I extracted this discipline into a clean-room, zero-dependency MIT CLI you can drop into your own deploy script or CI pipeline:
-- **[d1-zero-downtime-guard](https://github.com/nuttawut-suratin/d1-zero-downtime-guard)**
+### Rejection Criteria
+- **Why rejected:** On SQLite/D1, `INSERT OR REPLACE` deletes the existing row before inserting the new one. Any omitted columns (such as `plan_tier`, `created_at`, or `role`) are silently reset/lost, and `ON DELETE CASCADE` rules can wipe related child rows.
+
+### Revised Additive Query *(Approved After Verification)*
+
+```sql
+INSERT INTO user_profiles (user_id, display_name)
+VALUES ('u-demo-1', 'Updated Name')
+ON CONFLICT(user_id) DO UPDATE SET
+  display_name = excluded.display_name;
+```
+
+### Verification After Fix
+1. Run **[d1-zero-downtime-guard](https://github.com/nuttawut-suratin/d1-zero-downtime-guard)** (`scan-sql`) → **exit `0`** (`NO_INSERT_OR_REPLACE` cleared).
+2. Run a synthetic test asserting that `plan_tier` and `created_at` remain unchanged after the upsert.
+3. Understand the tool's boundary: `d1-zero-downtime-guard` **flags selected risky SQL patterns and detects net row-count decreases or missing tracked tables** — it does **not** verify row identity, column contents, or uptime. Pair it with invariant tests for critical entities.
 
 ---
 
-## Lesson 2 — Fix Database Read Amplification Before Traffic Spikes
+## Lesson 2 — Separate Caching, Indexing, and Row Width on D1
 
-On serverless edge databases like Cloudflare D1, surprise bottlenecks rarely come from disk size — they come from **how many rows your hot path scans per request.**
+On Cloudflare D1, billed **`rows_read`** depends on **rows scanned**, not bytes returned. Each lever solves a different problem:
 
-When public read bursts hit a wide table containing both lightweight lookup fields and large, rarely-needed payload columns, identical reads multiply quickly.
+1. **Edge/KV Caching** reduces **total query volume** reaching D1.
+2. **Selective Indexes (`SEARCH ... USING INDEX`)** reduce **rows scanned per query**.
+3. **Hot/Cold Table Separation** reduces **row byte size and cache serialization overhead** *(shrinking row width alone does not cut billed `rows_read` without fewer scanned rows).*
 
-**What worked:**
-1. Split narrow **hot lookup metadata** from **cold detail payloads**.
-2. Place a bounded **Edge Cache + KV read-through shield** in front of high-frequency public reads.
-3. Combine short TTL safety nets with targeted key invalidation on writes.
+**Measured impact (matched pre/post observation windows):**
+- D1 rows read/day: **`2,292.4M → 46.5M`** (**`-97.97%`**)
+- Average rows read/query: **`1,278 → 42`** (**`-96.71%`**)
 
-**Measured impact:**
-- D1 rows read/day: **`2,292.4M → 46.5M`** (**`-98.0%`**)
-- Average rows read/query: **`1,278 → 42`** (**`-96.7%`**)
-- Sustained peak: **`685K req/day`** with **`0 / 16` Worker errors**
-
-Full sanitized architecture breakdown:
+Full sanitized breakdown + synthetic `EXPLAIN QUERY PLAN` check:
 - **[case-study-d1-98pct-read-reduction](https://github.com/nuttawut-suratin/case-study-d1-98pct-read-reduction)**
 
 ---
 
-## Lesson 3 — Audit Hidden Cloud Costs, Not Just Traffic
+## Lesson 3 — Control Hidden Cloud Costs & Document Tradeoffs
 
-A healthy business requires healthy unit economics. Yet on small-to-medium SaaS deployments, monthly cloud bills often climb because of **default background overhead** rather than real user demand.
+Small-to-medium SaaS deployments often accumulate avoidable cloud spend from **default Ops Agent telemetry ingestion** and **Tier 2 Cloud Run region pricing**.
 
-When my monthly Google Cloud bill crept up to **`฿2,324/mo`**, a SKU-level audit uncovered two quiet drivers:
-1. Default VM **Ops Agent telemetry & verbose log ingestion** continuously filling Cloud Monitoring / Logging.
-2. Running bursty Cloud Run services in a **Tier 2** pricing region with unoptimized scaling defaults.
+By trimming noisy `INFO`/`DEBUG` telemetry (while keeping `WARNING`/`ERROR`/`CRITICAL` alerts) and migrating Cloud Run side-by-side to a **Tier 1** region (`--min-instances=0`, bounded `--max-instances`, `--cpu-throttling`), our **estimated GCP-only monthly cost index** dropped from **`100 → ~45`** (`~50%` estimated reduction; zero planned downtime).
 
-**What worked:** Trimming noisy info/debug telemetry while keeping error/uptime alerts, then migrating Cloud Run side-by-side to a **Tier 1** region with `--min-instances=0`, explicit `--max-instances`, and `--cpu-throttling`.
+**Tradeoffs considered explicitly:**
+- `--min-instances=0` introduces cold-start latency on idle services.
+- Aggressive log exclusions reduce diagnostic detail for rare incidents.
+- **Budget alerts notify only** — they do not hard-cap spend automatically.
 
-**Measured impact:**
-- Estimated monthly GCP spend: **`฿2,324 → ~฿1,050 / mo`** (**`~50%` reduction**)
-- Downtime during cutover: **`0`**
-
-Full FinOps playbook & reusable checklist:
+Full FinOps write-up & reusable checklist:
 - **[case-study-gcp-cost-optimization](https://github.com/nuttawut-suratin/case-study-gcp-cost-optimization)**
 
 ---
 
-## 5-Point Pre-Ship Checklist for AI-First Builders
+## 5-Point Pre-Ship Checklist
 
-Before letting any AI-assisted update touch paying users:
-
-- [ ] **No destructive SQL:** Scan migrations for `DROP`, `TRUNCATE`, unbounded `DELETE`, and `INSERT OR REPLACE`.
-- [ ] **Verify row-count parity:** Confirm critical tables satisfy `afterCount >= beforeCount` after every deploy.
-- [ ] **Profile the hottest endpoint:** Check `rows_read` and index usage before adding bigger compute.
-- [ ] **Cap cloud spend by default:** Set `min-instances=0`, explicit `max-instances`, log exclusions, and `50% / 80% / 100%` billing alerts.
-- [ ] **Keep private IP private:** Never expose core business logic, credentials, hidden endpoints, or customer data in public repos.
+- [ ] **Inspect AI diffs critically:** Reject destructive SQL shortcuts (`DROP`, `TRUNCATE`, unbounded `DELETE`, `INSERT OR REPLACE`).
+- [ ] **Verify row counts AND invariants:** Net count parity alone cannot detect `A,B → A,C` replacements.
+- [ ] **Verify query plans locally:** Run `EXPLAIN QUERY PLAN` on synthetic data to confirm `SEARCH ... USING INDEX`.
+- [ ] **Document cloud cost tradeoffs:** Balance cold starts, log retention, and notification-only budget alerts.
+- [ ] **Keep private IP private:** Never expose core business code, credentials, raw invoices, or customer data publicly.
 
 ---
 
-**Author:** Nuttawut Suratin (Boom) — [StudioFlow Cloud](https://studioflowcloud.com) · [GitHub Profile](https://github.com/nuttawut-suratin)
+**Author:** Nuttawut Suratin (Boom) — [nuttawut.com](https://nuttawut.com) · [GitHub Profile](https://github.com/nuttawut-suratin)
 
-<sub>Notice: Core application source code and product-specific workflows remain strictly private. This article shares generic production engineering lessons and aggregate benchmarks only.</sub>
+<sub>Notice: Core application source code and product-specific workflows remain strictly private. This article shares generic engineering lessons and synthetic examples only.</sub>
