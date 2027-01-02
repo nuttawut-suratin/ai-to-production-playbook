@@ -12,6 +12,7 @@ Written by **Nuttawut Suratin (Boom)** — Cloud & Applied AI Engineer and found
 | :---: | :--- | :---: | :--- |
 | **01** | **From Photographer to Solo AI SaaS Builder: 3 Production Lessons & How I Reject Risky AI Output** | [EN](./articles/01-three-lessons-shipping-commercial-ai-saas.md) · [TH](./articles/01-three-lessons-shipping-commercial-ai-saas.th.md) | SQL review & rejection example, D1 caching vs indexing, estimated GCP FinOps tradeoffs |
 | **02** | **Why Row-Count Checks Miss Silent Data Corruption (`[A, B] -> [A, C]`)** | [EN](./articles/02-why-row-count-checks-miss-silent-data-corruption.md) · [TH](./articles/02-why-row-count-checks-miss-silent-data-corruption.th.md) | Equal-count swap blind spots, tracked row-key & column invariants (`v1.1.0`), hashed snapshots |
+| **03** | **The 5-Minute AI Diff Review: 6 Red Flags I Always Reject Before Merging** | [EN](./articles/03-five-minute-ai-diff-review-six-red-flags.md) · [TH](./articles/03-five-minute-ai-diff-review-six-red-flags.th.md) | Destructive SQL, silent fallbacks, unbounded queries, N+1 loops, broad wipes, fake tests |
 
 ---
 
